@@ -1,24 +1,28 @@
 import './style.css';
+import { idleInterval, MotionCadence } from './renderCadence';
 import {
   defaultKeyboardLayout, isKeyboardLayout, isMainTypingKey, keyAtPoint, keyForCode, keyHand, keyPoint, keyPosition,
-  typingShiftFor, type KeyboardLayout, type KeyPlacement,
+  typingShiftFor, type Hand, type KeyboardLayout, type KeyPlacement,
 } from './keyboard';
 import {
   addMouseClickEffect, drawMouseClickEffects, emptyMouseButtonDepths, mouseGripPoint, mouseHomeFor,
   type MouseButton, type MouseClickEffect, type MousePosition,
 } from './mouse';
-import { drawBearScene, drawSceneChair, scene, typingHover, type Character, type HeadHitArea, type HeadRubMotion, type PawMotion } from './bearScene';
+import {
+  drawBearScene, drawSceneChair, releaseInteractionLayers, scene, shortTapPoint, typingHover,
+  type Character, type HeadHitArea, type HeadRubMotion, type PawMotion,
+} from './bearScene';
 import { drawFishingFrame, fishingEntryFrame, fishingFrameMs } from './fishing';
 import { fishingChairMotion, fishingEnterMs, fishingHandoff } from './fishingChairMotion';
-import { smoothStep } from './drawUtils';
+import { mix, smoothStep } from './drawUtils';
 import {
   bobaDurationMs, deepSleepIdleMs, deskIdleEnterMs, deskIdleExitPoseAt, deskIdleFrameMs, deskIdlePoseAt, idleDelayMs,
   isLateNight, shortIdleCooldownMs, teaDurationMs, shortIdleMaxMs, shortIdleMinMs, shortIdleTriggerChance, type DeskIdlePose,
   type IdleKind,
 } from './idleActions';
-import { characterSwitchMs, drawCharacterSwitch, switchSpritesReady } from './characterSwitch';
+import { characterSwitchMs, drawCharacterSwitch, switchHoldUntil } from './characterSwitch';
 import { drawEntrance, entranceMs } from './entrance';
-import { drawExit, exitMs, redrawWhenExitLoads, releaseExitBuffer } from './exit';
+import { drawExit, exitHoldUntil, exitMs } from './exit';
 import { drawStretchFrame } from './stretch';
 import { stretchChairMotion, stretchDurationMs } from './stretchMotion';
 import { whistleDurationMs } from './whistle';
@@ -40,8 +44,17 @@ import {
   restReminderResponseMs, restReminderSceneOffset, restReminderTitleFrameMs,
 } from './restReminder';
 
+// 按键进度从 0 到 1。重敲时只需抬到接触点上方，不必整只爪子收回。
 const contactProgress = 0.75;
-const changeKeySeconds = 0.06;
+const repeatLiftProgress = 0.46;
+const repeatLiftSeconds = 0.065;
+const keyReleaseSeconds = 0.14;
+const keyPressSeconds = 0.098;
+const chordPressSeconds = 0.085;
+const mouseReachSeconds = 0.215;
+const fullTravelDistance = 130;
+// 悬停高度的趋近速率（每秒）。连续输入时回落更慢，便于下一次换手。
+const hoverRate = { raise: 22, singleRelease: 20, consecutiveRelease: 6 };
 const mouseIdleDelayMs = 350;
 const typingIdleDelayMs = 450;
 const keyReleaseForMouse = 0.38;
@@ -113,6 +126,7 @@ interface HeadRubGesture {
   pointerId: number;
   start: MousePosition;
   offset: MousePosition;
+  sample?: { clientX: number; clientY: number; bounds: DOMRect; pending: boolean };
 }
 
 interface PendingKeyTap {
@@ -153,7 +167,7 @@ type ShortIdleKind = keyof typeof shortIdleActions;
 const shortIdleKinds = Object.keys(shortIdleActions) as ShortIdleKind[];
 
 function isShortIdle(kind: string): kind is ShortIdleKind {
-  return Object.hasOwn(shortIdleActions, kind);
+  return Object.prototype.hasOwnProperty.call(shortIdleActions, kind);
 }
 
 function pickShortIdle(character: Character): ShortIdleKind {
@@ -211,19 +225,6 @@ function pressDepthAt(progress: number): number {
   return Math.max(0, (progress - contactProgress) / (1 - contactProgress));
 }
 
-function keyTarget(motion: KeyMotion | null, devicesFacePet: boolean, keyboardLayout: KeyboardLayout): HandTarget | null {
-  if (!motion) return null;
-  const depth = pressDepthAt(motion.progress);
-  return {
-    id: motion.key,
-    pose: {
-      aim: keyPoint(motion.key, depth, devicesFacePet, keyboardLayout),
-      swing: Math.min(1, motion.progress / contactProgress),
-      pressDepth: depth,
-    },
-  };
-}
-
 function updateHand(hand: HandMotion, target: HandTarget | null, seconds: number): boolean {
   if (!target) {
     hand.target = null;
@@ -236,27 +237,29 @@ function updateHand(hand: HandMotion, target: HandTarget | null, seconds: number
   if (hand.target !== target.id) {
     const from = hand.pose;
     hand.keyDistance = hand.target !== 'mouse' && target.id !== 'mouse' && from
-      ? Math.min(1, Math.hypot(next.aim.x - from.aim.x, next.aim.y - from.aim.y) / 130) : 0;
+      ? Math.min(1, Math.hypot(next.aim.x - from.aim.x, next.aim.y - from.aim.y) / fullTravelDistance) : 0;
     hand.target = target.id;
     hand.from = hand.pose;
     hand.travel = 0;
   }
 
-  // 同一只爪换键或在键盘和鼠标之间切换时，从当前画面接着走。
-  hand.travel = Math.min(1, hand.travel + seconds / (changeKeySeconds + 0.06 * hand.keyDistance));
+  // 落键前完成横移，转去拿鼠标时留出屈臂的时间。
+  const travelSeconds = target.id === 'mouse' ? mouseReachSeconds
+    : chordPressSeconds * contactProgress * (0.65 + 0.35 * hand.keyDistance);
+  hand.travel = Math.min(1, hand.travel + seconds / travelSeconds);
   if (hand.from && hand.travel < 1) {
-    const mix = hand.travel * hand.travel * (3 - 2 * hand.travel);
+    const t = smoothStep(hand.travel);
     const from = hand.from;
-    const arc = Math.sin(Math.PI * mix);
+    const arc = Math.sin(Math.PI * t);
     const betweenKeys = !from.mouseGrip && target.id !== 'mouse';
     hand.pose = {
       aim: {
-        x: from.aim.x + (next.aim.x - from.aim.x) * mix,
-        y: from.aim.y + (next.aim.y - from.aim.y) * mix - (betweenKeys ? 3 + 5 * hand.keyDistance : 0) * arc,
+        x: mix(from.aim.x, next.aim.x, t),
+        y: mix(from.aim.y, next.aim.y, t) - (betweenKeys ? 3 + 5 * hand.keyDistance : 0) * arc,
       },
-      swing: Math.max(0, from.swing + (next.swing - from.swing) * mix - (betweenKeys ? 0 : 0.26 * arc)),
-      pressDepth: from.pressDepth + (next.pressDepth - from.pressDepth) * mix,
-      mouseGrip: (from.mouseGrip ?? 0) * (1 - mix) + (next.mouseGrip ?? 0) * mix,
+      swing: Math.max(0, mix(from.swing, next.swing, t) - (betweenKeys ? 0 : 0.26 * arc)),
+      pressDepth: mix(from.pressDepth, next.pressDepth, t),
+      mouseGrip: mix(from.mouseGrip ?? 0, next.mouseGrip ?? 0, t),
     };
     return true;
   }
@@ -288,6 +291,9 @@ async function startBearScene(
   positionRestReminderButton(restButton);
   const canvasProjections: CanvasKeyProjection[] = [];
   let inputEnabled = true;
+  let lowPowerMode = false;
+  const cadence = new MotionCadence();
+  let adaptive = false;
   const displayContext = ctx;
   let frameBuffer: HTMLCanvasElement | undefined;
   let baseOpacity = 100;
@@ -367,7 +373,16 @@ async function startBearScene(
   if (tauri) {
     const { core } = tauri;
     try {
+      // Subscribe before fetching the initial state so a change during startup isn't lost.
+      let powerEvent = false;
+      await petWindow?.listen<boolean>('pet-low-power', ({ payload }) => {
+        powerEvent = true;
+        lowPowerMode = payload;
+        cadence.reset();
+      }).catch(console.error);
       const settings = await core.invoke<PetSettings>('get_pet_settings');
+      adaptive = settings.lowPowerMode !== undefined;
+      if (!powerEvent) lowPowerMode = settings.lowPowerMode ?? false;
       inputEnabled = settings.inputEnabled;
       if (settings.linuxInput !== undefined && settings.linuxInput !== 'wayland') {
         const buffer = document.createElement('canvas');
@@ -397,7 +412,12 @@ async function startBearScene(
       event.preventDefault();
       resetMouseButtons();
       clearMouseClickEffects(80);
-      void core.invoke('open_pet_menu', { x: event.clientX, y: event.clientY }).catch((error: unknown) => {
+      void core.invoke('open_pet_menu', {
+        x: event.clientX,
+        y: event.clientY,
+        viewportWidth: window.innerWidth,
+        viewportHeight: window.innerHeight,
+      }).catch((error: unknown) => {
         console.error('打开桌宠菜单失败', error);
         status.textContent = '打开桌宠菜单失败';
       });
@@ -414,8 +434,9 @@ async function startBearScene(
   let characterSwitch: { to: Character; startedAt: number } | null = null;
   let gazeKey: KeyPlacement | undefined;
   let windowVisible = true;
+  let nativeReveal = false;
   function isHidden(): boolean {
-    return document.hidden || !windowVisible;
+    return !windowVisible || (document.hidden && !nativeReveal);
   }
 
   let entranceStartedAt: number | null = isHidden() ? null : performance.now();
@@ -438,18 +459,23 @@ async function startBearScene(
   let pointer: MousePosition | null = null;
   let nativeMouse = false;
   let mouseIdleTimer: number | undefined;
+  let mouseIdleAt = 0;
+  let mouseScaleX = 1;
+  let mouseScaleY = 1;
   let leftMainUntil = -Infinity;
   let rightMainUntil = -Infinity;
   let typingIdleTimer: number | undefined;
+  let typingIdleAt = Infinity;
   const typingOffset = { x: 0, y: 0 };
   const typingGaze = { x: 0, y: 0 };
   let typingReady = 0;
   let frameId: number | null = null;
+  let heldFrameTimer: number | undefined;
+  let holdUntil = 0;
   let previousTime = 0;
   let typingStartedAt = -Infinity;
   let lastKeyPressAt = -Infinity;
   let sweat: { startedAt: number; lastPressAt: number } | null = null;
-  let sweatIdleTimer: number | undefined;
   let lastActivityAt = performance.now();
   let activeIdle: { kind: IdleKind; startedAt: number; manual?: boolean } | null = null;
   let idleExit: IdleExit | null = null;
@@ -727,10 +753,12 @@ async function startBearScene(
       return;
     }
 
+    // Leave pose deadlines and the end of each action on their original clock.
+    const interval = adaptive ? idleInterval(deskIdleFrameMs, activeIdle.kind === 'sleep', lowPowerMode) : deskIdleFrameMs;
     if (restReminder?.phase === 'rubbing') {
       const elapsed = now - activeIdle.startedAt;
       const titleWait = reducedMotion.matches ? Infinity : restReminderTitleFrameMs - elapsed % restReminderTitleFrameMs;
-      const nextFrameAt = now + Math.min(deskIdleFrameMs, titleWait);
+      const nextFrameAt = now + Math.min(interval, titleWait);
       const time = performance.now();
       armIdleTimer(time, nextFrameAt - time);
       return;
@@ -751,7 +779,7 @@ async function startBearScene(
       }
       const enterMs = deskIdleEnterMs[activeIdle.kind];
       if (elapsed < enterMs) scheduleMotion();
-      const wait = elapsed < enterMs ? enterMs - elapsed : deskIdleFrameMs;
+      const wait = elapsed < enterMs ? enterMs - elapsed : interval;
       armIdleTimer(now, Math.min(wait, remaining));
       return;
     }
@@ -770,11 +798,13 @@ async function startBearScene(
       ? enterMs - elapsed
       : activeIdle.kind === 'fishing'
         ? fishingFrameMs - (elapsed - fishingCycleStartMs + fishingEntryOffsetMs) % fishingFrameMs
-        : deskIdleFrameMs;
+        : interval;
     armIdleTimer(now, Math.min(wait, deepSleepRemaining));
   }
 
   function render(): void {
+    // Settings and resize events can still arrive after the caches are released.
+    if (isHidden() && exitStartedAt === null) return;
     drawFrame();
     syncPassThroughHover();
     if (frameBuffer) {
@@ -828,8 +858,11 @@ async function startBearScene(
     }
   }
 
+  const restingChair = fishingChairMotion(0);
+
   function drawFrame(): void {
     const now = performance.now();
+    holdUntil = 0;
     if (frameBuffer) ctx.reset?.();
     ctx.setTransform(canvas.width / scene.width, 0, 0, canvas.height / scene.height, 0, 0);
     ctx.clearRect(0, 0, scene.width, scene.height);
@@ -838,6 +871,7 @@ async function startBearScene(
       headHitArea = null;
       fishingFrameVisible = false;
       drawExit(ctx, elapsed, character, workstation);
+      holdUntil = exitStartedAt + exitHoldUntil(elapsed);
       return;
     }
     if (entranceStartedAt !== null) {
@@ -851,6 +885,8 @@ async function startBearScene(
       endEntrance(now);
     }
     updateCharacterSwitch(now);
+    // Sweat already keeps animation frames running throughout its fade.
+    if (sweat && now - sweat.lastPressAt >= rapidKeyGapMs + sweatFadeMs) sweat = null;
     const sweatMotion = sweat && {
       elapsedMs: now - sweat.startedAt,
       opacity: 1 - Math.min(1, Math.max(0, (now - sweat.lastPressAt - rapidKeyGapMs) / sweatFadeMs)),
@@ -871,7 +907,9 @@ async function startBearScene(
     if (characterSwitch) {
       headHitArea = null;
       fishingFrameVisible = false;
-      drawCharacterSwitch(ctx, now - characterSwitch.startedAt, character, characterSwitch.to, facing, workstation);
+      const elapsed = now - characterSwitch.startedAt;
+      drawCharacterSwitch(ctx, elapsed, character, characterSwitch.to, facing, workstation);
+      holdUntil = characterSwitch.startedAt + switchHoldUntil(elapsed);
       return;
     }
     if (cheekPinch.amount > 0) {
@@ -917,7 +955,7 @@ async function startBearScene(
     }
     if (!fishing || amount === 0) {
       headHitArea = drawBearScene(ctx, left.pose, right.pose, workstation, character, 'left', headRub, sweatMotion,
-        undefined, 1, deskIdle, false, deskIdle ? undefined : typingGaze, typingOffset);
+        undefined, 1, deskIdle, false, deskIdle ? undefined : typingGaze, typingOffset, true);
       drawMouseClickEffects(ctx, mouseClickEffects, character === '一二', now, scene.width);
       return;
     }
@@ -939,7 +977,7 @@ async function startBearScene(
       return;
     }
     headHitArea = drawBearScene(ctx, left.pose, right.pose, workstation, character, facing,
-      headRub, sweatMotion, fishingChairMotion(amount), 1, null, false, undefined, typingOffset);
+      headRub, sweatMotion, amount === 0 ? restingChair : fishingChairMotion(amount), 1, null, false, undefined, typingOffset);
     drawMouseClickEffects(ctx, mouseClickEffects, character === '一二', now, scene.width);
   }
 
@@ -966,15 +1004,6 @@ async function startBearScene(
 
   function updateCharacterSwitch(now: number): void {
     if (!characterSwitch && selectedCharacter === character) return;
-
-    if (!switchSpritesReady()) {
-      characterSwitch = null;
-      idleExit = null;
-      character = selectedCharacter;
-      updateSceneLabel();
-      status.textContent = `已选择${character}`;
-      return;
-    }
 
     if (characterSwitch && now - characterSwitch.startedAt >= characterSwitchMs) {
       character = characterSwitch.to;
@@ -1086,7 +1115,15 @@ async function startBearScene(
   }
 
   function resizeCanvas(): void {
+    // Resolve pending moves in the coordinate system in which they arrived.
+    for (const gesture of [headRubGesture, cheekPinchGesture]) {
+      if (!gesture) continue;
+      updateGestureOffset(gesture);
+      gesture.sample = undefined;
+    }
     const box = canvas.getBoundingClientRect();
+    mouseScaleX = scene.width / Math.max(1, canvas.clientWidth) * 0.18;
+    mouseScaleY = scene.height / Math.max(1, canvas.clientHeight) * 0.18;
     const scale = Math.min(window.devicePixelRatio || 1, 2);
     const width = Math.max(1, Math.round(box.width * scale));
     const height = Math.max(1, Math.round(box.height * scale));
@@ -1102,33 +1139,107 @@ async function startBearScene(
     render();
   }
 
-  function keyForMousePaw(mouseActive: boolean): KeyMotion | null {
-    let target: KeyMotion | null = null;
-    // 右爪在画面左侧。交给鼠标后，按键剩余的回弹不再抢回这只爪。
-    for (const motion of motions.values()) {
-      if (keyHand(motion.key, workstation.devicesFacePet, motion.expandedMousePaw) !== 'left') continue;
-      const finishingRelease = !mouseActive && left.target === motion.key;
-      if (motion.holds > 0 || motion.completingTap || motion.progress > keyReleaseForMouse || finishingRelease) {
-        target = motion;
-      }
-    }
-    return target;
+  function needsPaw(motion: KeyMotion): boolean {
+    return motion.holds > 0 || motion.completingTap || motion.progress > keyReleaseForMouse;
   }
 
-  function updateScene(seconds: number, immediate = false): boolean {
+  function mousePawIsTyping(): boolean {
+    if (hasHeldMouseButton()) return false;
+    for (const motion of motions.values()) {
+      if (needsPaw(motion) && keyHand(motion.key, workstation.devicesFacePet, motion.expandedMousePaw) === 'left') {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function mouseTarget(active: boolean, typing: boolean, seconds: number, immediate: boolean): HandTarget | null {
+    if (!active && left.target !== 'mouse') return null;
+    const current = left.pose?.swing ?? 0;
+    const duration = !active && typing ? keyPressSeconds : mouseReachSeconds;
+    const step = immediate ? 1 : seconds / duration;
+    const swing = active ? Math.min(1, current + step) : Math.max(0, current - step);
+    if (!swing) return null;
+
+    const buttons = workstation.mouseButtons;
+    return {
+      id: 'mouse',
+      pose: {
+        aim: mouseGripPoint(mouse, workstation.devicesFacePet, buttons),
+        swing,
+        pressDepth: Math.max(buttons.left, buttons.right, buttons.middle) * 0.25,
+        mouseGrip: 1,
+      },
+    };
+  }
+
+  function keyTarget(side: Hand, motion: KeyMotion | null, other: KeyMotion | null): HandTarget | null {
     const { devicesFacePet, keyboardLayout } = workstation;
-    const mouseActive = mouseIdleTimer !== undefined || hasHeldMouseButton();
-    workstation.mouseButtons.left = mouseButtons.left.progress;
-    workstation.mouseButtons.right = mouseButtons.right.progress;
-    workstation.mouseButtons.middle = mouseButtons.middle.progress;
-    const leftKeyMotion = keyForMousePaw(mouseActive);
-    let leftTarget = keyTarget(leftKeyMotion, devicesFacePet, keyboardLayout);
-    let rightTarget: KeyMotion | null = null;
+    // 一爪落键，另一爪稍抬。伸手够鼠标时，空闲爪随身体前倾搭在键盘后沿。
+    const brace = side === 'right' && left.pose ? (left.pose.mouseGrip ?? 0) * left.pose.swing : 0;
+    const hover = Math.max((0.78 - 0.05 * pressDepthAt(other?.progress ?? 0)) * typingReady, 0.70 * brace);
+    if (!motion) {
+      if (!hover) return null;
+      return { id: 'hover', pose: { aim: typingHover(side, typingOffset.x, brace), swing: hover, pressDepth: 0 } };
+    }
+    const depth = pressDepthAt(motion.progress);
+    const point = keyPoint(motion.key, depth, devicesFacePet, keyboardLayout);
+    let aim = motion.key.code.startsWith('Key') ? point : shortTapPoint(point, side);
+    const swing = Math.min(1, motion.progress / contactProgress);
+    // 抬爪时尽早给另一爪让位，落爪时提前对准键帽，避免连敲 G、H 时挤在一起。
+    const travel = motion.holds > 0 || motion.completingTap ? hover : typingReady;
+    if (swing < travel) {
+      const home = typingHover(side, typingOffset.x, brace);
+      const back = smoothStep(1 - swing / travel);
+      aim = { x: mix(aim.x, home.x, back), y: mix(aim.y, home.y, back) };
+    }
+    return { id: motion.key, pose: { aim, swing: Math.max(swing, hover), pressDepth: depth } };
+  }
+
+  function updateTypingPose(
+    leftKey: KeyMotion | null, rightKey: KeyMotion | null, mouseActive: boolean, seconds: number, immediate: boolean,
+  ): boolean {
+    const { devicesFacePet, keyboardLayout } = workstation;
+    let homeShift = 0;
+    if (!mouseActive && !headRubGesture && !cheekPinchGesture) {
+      const now = performance.now();
+      const leftMain = leftKey ? isMainTypingKey(leftKey.key) : leftMainUntil > now;
+      const rightMain = rightKey ? isMainTypingKey(rightKey.key) : rightMainUntil > now;
+      // 在小键盘一侧的爪子够向字母区时，上身多跟进一点。
+      if (leftMain || rightMain) {
+        const reachingIn = devicesFacePet ? leftMain : rightMain;
+        homeShift = typingShiftFor(keyboardLayout, devicesFacePet) * (reachingIn ? 1.25 : 0.76);
+      }
+    }
+    const goalX = homeShift * Math.min(1, typingReady * 2);
+    const goalY = typingReady * 4.5;
+    const gazePoint = gazeKey && keyPoint(gazeKey, 0, devicesFacePet, keyboardLayout);
+    const lookX = gazePoint ? Math.max(-2, Math.min(20, (gazePoint.x - 170) / 15)) : 0;
+    const gazeBlend = immediate ? 1 : 1 - Math.exp(-12 * seconds);
+    typingGaze.x = approach(typingGaze.x, lookX, gazeBlend, 0.04);
+    typingGaze.y = 2 * typingReady;
+    const typingBlend = immediate ? 1 : 1 - Math.exp(-(motions.size ? 16 : 8) * seconds);
+    typingOffset.x = approach(typingOffset.x, goalX, typingBlend, 0.05);
+    typingOffset.y = approach(typingOffset.y, goalY, typingBlend, 0.05);
+    return typingOffset.x !== goalX || typingOffset.y !== goalY || typingGaze.x !== lookX;
+  }
+
+  function updatePaws(seconds: number, immediate: boolean): boolean {
+    const mouseHeld = hasHeldMouseButton();
+    const mouseActive = mouseHeld || (mouseIdleTimer !== undefined && motions.size === 0);
+    for (const button of mouseButtonOrder) workstation.mouseButtons[button] = mouseButtons[button].progress;
+
+    let leftKey: KeyMotion | null = null;
+    let rightKey: KeyMotion | null = null;
     let activeKey: KeyPlacement | undefined;
     depths.clear();
     for (const [key, motion] of motions) {
-      // 顺序按最近一次按下更新。每只爪优先照顾自己这侧最后按的键。
-      if (keyHand(key, devicesFacePet, motion.expandedMousePaw) === 'right') rightTarget = motion;
+      // 左右以画面为准。鼠标按住时左爪不换手，其余时间每只爪优先敲最近按下的键。
+      if (mouseHeld || keyHand(key, workstation.devicesFacePet, motion.expandedMousePaw) === 'right') {
+        rightKey = motion;
+      } else if (needsPaw(motion) || left.target === key) {
+        leftKey = motion;
+      }
       if (motion.holds > 0 || motion.completingTap) activeKey = key;
       const depth = pressDepthAt(motion.progress);
       if (depth > 0) depths.set(key, depth);
@@ -1136,59 +1247,24 @@ async function startBearScene(
     // 松键回弹时保持原朝向，避免在连续敲键之间闪回左侧。
     if (activeKey || motions.size === 0) gazeKey = activeKey;
 
-    let mouseMoving = false;
-    if (!leftTarget && (mouseActive || left.target === 'mouse')) {
-      const goal = mouseActive ? 1 : 0;
-      const swing = approach(left.pose?.swing ?? 0, goal, immediate ? 1 : 1 - Math.exp(-18 * seconds), 0.004);
-      mouseMoving = swing !== goal;
-      if (swing > 0) {
-        const clickPress = Math.max(
-          workstation.mouseButtons.left,
-          workstation.mouseButtons.right,
-          workstation.mouseButtons.middle,
-        );
-        leftTarget = {
-          id: 'mouse',
-          pose: {
-            aim: mouseGripPoint(mouse, devicesFacePet, workstation.mouseButtons),
-            swing,
-            pressDepth: clickPress * 0.25,
-            mouseGrip: 1,
-          },
-        };
-      }
-    }
-    // 连敲时两只爪子停在键面上方，短暂停顿只回到预备姿势。
     const readyGoal = activeKey ? 1 : 0;
-    const readyBlend = immediate ? 1 : 1 - Math.exp(-(readyGoal ? 22 : 6) * seconds);
-    typingReady = approach(typingReady, readyGoal, readyBlend, 0.008);
-    function poised(target: HandTarget | null, side: 'left' | 'right'): HandTarget | null {
-      if (!typingReady || target?.id === 'mouse') return target;
-      const hover = 0.78 * typingReady;
-      if (!target) return { id: 'hover', pose: { aim: typingHover[side], swing: hover, pressDepth: 0 } };
-      target.pose.swing = Math.max(target.pose.swing, hover);
-      return target;
-    }
-    const leftMoving = updateHand(left, poised(leftTarget, 'left'), seconds);
-    const rightMoving = updateHand(right, poised(keyTarget(rightTarget, devicesFacePet, keyboardLayout), 'right'), seconds);
-    let homeShift = 0;
-    if (!mouseActive && !headRubGesture && !cheekPinchGesture) {
-      const now = performance.now();
-      const leftMain = leftKeyMotion ? isMainTypingKey(leftKeyMotion.key) : leftMainUntil > now;
-      const rightMain = rightTarget ? isMainTypingKey(rightTarget.key) : rightMainUntil > now;
-      if (leftMain && rightMain) homeShift = typingShiftFor(keyboardLayout, devicesFacePet);
-    }
-    const goal = { x: homeShift * 0.28, y: typingReady * 1.8 };
-    const gazePoint = gazeKey && keyPoint(gazeKey, 0, devicesFacePet, keyboardLayout);
-    const lookX = gazePoint ? Math.max(-2, Math.min(20, (gazePoint.x - 170) / 15)) : 0;
-    const gazeBlend = immediate ? 1 : 1 - Math.exp(-12 * seconds);
-    typingGaze.x = approach(typingGaze.x, lookX, gazeBlend, 0.04);
-    typingGaze.y = 2 * typingReady;
-    const typingBlend = immediate ? 1 : 1 - Math.exp(-(motions.size ? 16 : 8) * seconds);
-    typingOffset.x = approach(typingOffset.x, goal.x, typingBlend, 0.05);
-    typingOffset.y = approach(typingOffset.y, goal.y, typingBlend, 0.05);
-    const typingMoving = typingOffset.x !== goal.x || typingOffset.y !== goal.y
-      || typingReady !== readyGoal || typingGaze.x !== lookX;
+    const consecutive = lastKeyPressAt > typingStartedAt && performance.now() - lastKeyPressAt < rapidKeyGapMs;
+    const rate = activeKey ? hoverRate.raise : consecutive ? hoverRate.consecutiveRelease : hoverRate.singleRelease;
+    typingReady = approach(typingReady, readyGoal, immediate ? 1 : 1 - Math.exp(-rate * seconds), 0.008);
+
+    const grip = leftKey ? null : mouseTarget(mouseActive, !!rightKey, seconds, immediate);
+    const mouseMoving = grip !== null && grip.pose.swing !== (mouseActive ? 1 : 0);
+    // 右爪的支撑高度取决于本帧左爪的握鼠进度，先更新左爪。
+    const leftMoving = updateHand(left, grip ?? keyTarget('left', leftKey, rightKey), seconds);
+    const rightMoving = updateHand(right, keyTarget('right', rightKey, leftKey), seconds);
+    const bodyMoving = updateTypingPose(leftKey, rightKey, mouseActive, seconds, immediate);
+    return leftMoving || rightMoving || mouseMoving || bodyMoving || typingReady !== readyGoal;
+  }
+
+  function updateScene(seconds: number, immediate = false): boolean {
+    const pawsMoving = updatePaws(seconds, immediate);
+    updateGestureOffset(headRubGesture);
+    updateGestureOffset(cheekPinchGesture);
     const rubX = headRubGesture?.offset.x ?? 0;
     const rubY = headRubGesture?.offset.y ?? 0;
     const rubAmount = headRubGesture ? 1 : 0;
@@ -1211,7 +1287,33 @@ async function startBearScene(
     if (cheekPinch.amount === 0) cheekPinch.returning = false;
     const pinchMoving = cheekPinch.x !== pinchX || cheekPinch.y !== pinchY || cheekPinch.amount !== pinchAmount;
     render();
-    return leftMoving || rightMoving || mouseMoving || typingMoving || headMoving || pinchMoving;
+    return pawsMoving || headMoving || pinchMoving;
+  }
+
+  function updateKeyMotions(seconds: number): boolean {
+    let keysMoving = false;
+    // 单敲留出抬腕的时间，多键同按时沿用较短的落键时长，让两爪能同时按实。
+    const pressSeconds = inputs.size > 1 ? chordPressSeconds : keyPressSeconds;
+    const releaseSeconds = motions.size > 1 ? keyPressSeconds : keyReleaseSeconds;
+    for (const [key, motion] of motions) {
+      const held = motion.holds > 0 ? 1 : 0;
+      // 即使在首帧前松手，短敲也会先碰一次键帽，再开始回弹。
+      if (motion.lifting) {
+        // 重敲同一个键时先离开键面，再落下第二拍。
+        motion.progress = Math.max(repeatLiftProgress, motion.progress - seconds / repeatLiftSeconds);
+        motion.lifting = motion.progress > repeatLiftProgress;
+      } else if (motion.completingTap || held) {
+        // 轻点已经松开时，让剩下的落爪动作加快，在下一键前完成这一拍。
+        const speed = held ? 1 : 1 + 4 * motion.progress;
+        motion.progress = Math.min(1, motion.progress + speed * seconds / pressSeconds);
+        if (motion.progress === 1) motion.completingTap = false;
+      } else {
+        motion.progress = Math.max(0, motion.progress - seconds / releaseSeconds);
+      }
+      if (motion.progress === 0 && !motion.completingTap && !held) motions.delete(key);
+      keysMoving ||= motion.completingTap || motion.progress !== held;
+    }
+    return keysMoving;
   }
 
   function animate(time: number): void {
@@ -1220,27 +1322,13 @@ async function startBearScene(
       previousTime = 0;
       return;
     }
+    if (adaptive && !cadence.due(time, lowPowerMode)) {
+      scheduleMotion();
+      return;
+    }
     const seconds = previousTime === 0 ? 1 / 60 : Math.min((time - previousTime) / 1_000, 0.05);
     previousTime = time;
-    let keysMoving = false;
-
-    for (const [key, motion] of motions) {
-      const held = motion.holds > 0 ? 1 : 0;
-      // 即使在首帧前松手，短敲也会先碰一次键帽，再开始回弹。
-      if (motion.lifting) {
-        // 重敲同一个键时先离开键面，再落下第二拍。
-        motion.progress = Math.max(0.46, motion.progress - seconds / 0.065);
-        motion.lifting = motion.progress > 0.46;
-      } else if (motion.completingTap || held) {
-        motion.progress = Math.min(1, motion.progress + seconds / 0.085);
-        if (motion.progress === 1) motion.completingTap = false;
-      } else {
-        motion.progress = Math.max(0, motion.progress - seconds / 0.16);
-      }
-      if (motion.progress === 0 && !motion.completingTap && !held) motions.delete(key);
-      keysMoving ||= motion.completingTap || motion.progress !== held;
-    }
-
+    const keysMoving = updateKeyMotions(seconds);
     let mouseButtonsMoving = false;
     for (const button of mouseButtonOrder) {
       const motion = mouseButtons[button];
@@ -1256,21 +1344,44 @@ async function startBearScene(
     const handsMoving = updateScene(seconds);
     const idleEntering = !isHidden() && activeIdle !== null
       && time - activeIdle.startedAt < idleEnterDuration(activeIdle.kind);
-    if (!isHidden() && (canvasProjections.length || mouseClickEffects.length || keysMoving || mouseButtonsMoving || handsMoving || sweat || idleExit || idleEntering || pendingSleep || characterSwitch || entranceStartedAt !== null)
-      || (exitStartedAt !== null && performance.now() - exitStartedAt < exitMs)) {
-      scheduleMotion();
-    }
-    else {
+    const interacting = keysMoving || mouseButtonsMoving || handsMoving || sweat !== null
+      || canvasProjections.length > 0 || mouseClickEffects.length > 0;
+    // Once exit has taken over, an interrupted switch or idle action must
+    // not keep the animation loop running after the last exit frame.
+    const moving = exitStartedAt !== null
+      ? performance.now() - exitStartedAt < exitMs
+      : !isHidden() && (interacting || idleExit || idleEntering || pendingSleep || characterSwitch || entranceStartedAt !== null);
+    if (moving) {
+      // Only sleep on a known static pose. Any input can preempt this wait.
+      const wait = holdUntil && holdUntil - performance.now();
+      if (wait > 0 && frameId === null && !interacting) {
+        previousTime = 0;
+        heldFrameTimer = window.setTimeout(() => {
+          heldFrameTimer = undefined;
+          scheduleMotion();
+        }, Math.ceil(wait));
+      } else {
+        scheduleMotion();
+      }
+    } else {
       previousTime = 0;
-      if (exitStartedAt !== null && performance.now() - exitStartedAt >= exitMs) releaseExitBuffer();
-      if (!isHidden() && !activeIdle && !idleExit && !pendingSleep) scheduleIdleTick(performance.now());
+      if (exitStartedAt === null && !isHidden()) {
+        scheduleTypingIdle(time);
+        if (!activeIdle && !idleExit && !pendingSleep) scheduleIdleTick(performance.now());
+      }
     }
   }
 
-  function finishMotion(): void {
+  function cancelMotion(): void {
+    window.clearTimeout(heldFrameTimer);
+    heldFrameTimer = undefined;
     if (frameId !== null) cancelAnimationFrame(frameId);
     frameId = null;
     previousTime = 0;
+  }
+
+  function finishMotion(): void {
+    cancelMotion();
     updateScene(0, true);
     const idleEntering = !isHidden() && activeIdle !== null
       && performance.now() - activeIdle.startedAt < idleEnterDuration(activeIdle.kind);
@@ -1282,7 +1393,11 @@ async function startBearScene(
 
   function scheduleMotion(): void {
     if (isHidden() && exitStartedAt === null) return;
-    if (frameId === null) frameId = requestAnimationFrame(animate);
+    if (heldFrameTimer !== undefined) cancelMotion();
+    if (frameId === null) {
+      if (previousTime === 0) cadence.reset();
+      frameId = requestAnimationFrame(animate);
+    }
   }
 
   function updateInput(motion: KeyMotion): void {
@@ -1293,6 +1408,7 @@ async function startBearScene(
   function clearTypingIdle(): void {
     window.clearTimeout(typingIdleTimer);
     typingIdleTimer = undefined;
+    typingIdleAt = Infinity;
     leftMainUntil = -Infinity;
     rightMainUntil = -Infinity;
   }
@@ -1302,24 +1418,24 @@ async function startBearScene(
     const until = isMainTypingKey(key) && mouseIdleTimer === undefined && !hasHeldMouseButton() ? now + typingIdleDelayMs : -Infinity;
     if (keyHand(key, workstation.devicesFacePet, expandedMousePaw) === 'left') leftMainUntil = until;
     else rightMainUntil = until;
-    window.clearTimeout(typingIdleTimer);
-    typingIdleTimer = undefined;
-    const nextExpiry = Math.min(
+    if (typingIdleTimer !== undefined) {
+      window.clearTimeout(typingIdleTimer);
+      typingIdleTimer = undefined;
+    }
+    // Keep the original first deadline, including when one hand remains held.
+    typingIdleAt = Math.min(
       leftMainUntil > now ? leftMainUntil : Infinity,
       rightMainUntil > now ? rightMainUntil : Infinity,
     );
-    if (Number.isFinite(nextExpiry)) {
-      typingIdleTimer = window.setTimeout(() => {
-        typingIdleTimer = undefined;
-        scheduleMotion();
-      }, Math.ceil(nextExpiry - now));
-    }
   }
 
-  function clearSweat(): void {
-    window.clearTimeout(sweatIdleTimer);
-    sweatIdleTimer = undefined;
-    sweat = null;
+  // Active frames already check the typing pose. Only wake a sleeping loop.
+  function scheduleTypingIdle(frameTime: number): void {
+    if (typingIdleTimer !== undefined || !Number.isFinite(typingIdleAt) || typingIdleAt <= frameTime) return;
+    typingIdleTimer = window.setTimeout(() => {
+      typingIdleTimer = undefined;
+      scheduleMotion();
+    }, Math.max(0, Math.ceil(typingIdleAt - performance.now())));
   }
 
   function recordKeyPress(): void {
@@ -1328,16 +1444,13 @@ async function startBearScene(
     lastKeyPressAt = now;
     if (now - typingStartedAt <= sweatDelayMs) return;
 
-    sweat = { startedAt: sweat?.startedAt ?? now, lastPressAt: now };
-    window.clearTimeout(sweatIdleTimer);
-    sweatIdleTimer = window.setTimeout(() => {
-      clearSweat();
-      scheduleMotion();
-    }, rapidKeyGapMs + sweatFadeMs);
+    if (sweat) sweat.lastPressAt = now;
+    else sweat = { startedAt: now, lastPressAt: now };
   }
 
   function hold(source: string, key: KeyPlacement, fromKeyboard = false): void {
     if (inputs.has(source)) return;
+    cadence.input();
     if (fromKeyboard) recordKeyPress();
     const motion = motions.get(key) ?? { key, holds: 0, progress: 0, completingTap: false, lifting: false, expandedMousePaw: false };
     inputs.set(source, motion);
@@ -1345,8 +1458,10 @@ async function startBearScene(
       if (fromKeyboard) scheduleMotion();
       return;
     }
-    motion.expandedMousePaw = mouseIdleTimer === undefined && !hasHeldMouseButton();
-    motion.lifting = motion.progress > 0.46;
+    // 刚移动过鼠标就敲键时，先收回鼠标爪，避免两臂同时够向桌面两端。
+    motion.expandedMousePaw = !hasHeldMouseButton();
+    if (motion.expandedMousePaw && mouseIdleTimer !== undefined) resetPointer();
+    motion.lifting = motion.progress > repeatLiftProgress;
     motion.completingTap = true;
     noteHandKey(key, motion.expandedMousePaw);
     motions.delete(key);
@@ -1402,12 +1517,19 @@ async function startBearScene(
     mouseIdleTimer = undefined;
   }
 
+  function checkMouseIdle(): void {
+    const remaining = mouseIdleAt - performance.now();
+    if (remaining > 0) {
+      mouseIdleTimer = window.setTimeout(checkMouseIdle, Math.ceil(remaining));
+      return;
+    }
+    mouseIdleTimer = undefined;
+    scheduleMotion();
+  }
+
   function refreshMouseIdleTimer(): void {
-    window.clearTimeout(mouseIdleTimer);
-    mouseIdleTimer = window.setTimeout(() => {
-      mouseIdleTimer = undefined;
-      scheduleMotion();
-    }, mouseIdleDelayMs);
+    mouseIdleAt = performance.now() + mouseIdleDelayMs;
+    if (mouseIdleTimer === undefined) mouseIdleTimer = window.setTimeout(checkMouseIdle, mouseIdleDelayMs);
   }
 
   function setMouseButton(button: MouseButton, down: boolean): void {
@@ -1417,6 +1539,7 @@ async function startBearScene(
       clearTypingIdle();
       refreshMouseIdleTimer();
       if (!motion.held) {
+        cadence.input();
         motion.held = true;
         motion.completingTap = true;
         if (!fishingFrameVisible && !characterSwitch && entranceStartedAt === null && exitStartedAt === null) {
@@ -1435,50 +1558,56 @@ async function startBearScene(
 
   function moveMouse(deltaX: number, deltaY: number): void {
     if (headRubGesture || cheekPinchGesture) return;
-    clearTypingIdle();
-    if (!keyForMousePaw(true)) {
+    const wasIdle = mouseIdleTimer === undefined;
+    const previousX = mouse.x;
+    const previousY = mouse.y;
+    if (wasIdle) clearTypingIdle();
+    if (!mousePawIsTyping()) {
       // 换算桌面上的相对位移，在键盘左侧给鼠标留一小块活动范围；键鼠反向时轨迹同步旋转 180°。
       const home = mouseHomeFor(workstation.keyboardLayout);
       const direction = workstation.devicesFacePet ? -1 : 1;
-      const dx = direction * deltaX * scene.width / Math.max(1, canvas.clientWidth) * 0.18;
-      const dy = direction * deltaY * scene.height / Math.max(1, canvas.clientHeight) * 0.18;
+      const dx = direction * deltaX * mouseScaleX;
+      const dy = direction * deltaY * mouseScaleY;
       mouse.x = Math.max(home.x - 10, Math.min(home.x + 10, mouse.x + dx));
       mouse.y = Math.max(home.y - 12, Math.min(home.y + 12, mouse.y + dy));
     }
     refreshMouseIdleTimer();
-    scheduleMotion();
+    if (wasIdle || mouse.x !== previousX || mouse.y !== previousY) scheduleMotion();
   }
 
   window.addEventListener('pointermove', (event) => {
     if (event.pointerType !== 'mouse' || !inputEnabled) return;
-    recordActivity();
-    if (isManualInteractionActive()) return;
-    if (cheekPinchGesture?.pointerId === event.pointerId) {
-      if ((event.buttons & 1) === 0) {
-        if (stopCheekPinch()) scheduleMotion();
-        return;
-      }
-      if (!canvas.hasPointerCapture(event.pointerId)) canvas.setPointerCapture(event.pointerId);
-      const point = scenePoint(event);
-      const dx = point.x - cheekPinchGesture.start.x;
-      const dy = point.y - cheekPinchGesture.start.y;
-      const scale = Math.max(1, Math.hypot(dx, dy) / headRubRadius);
-      cheekPinchGesture.offset = { x: dx / scale, y: dy / scale };
-      scheduleMotion();
+    const gesture = cheekPinchGesture?.pointerId === event.pointerId ? cheekPinchGesture
+      : headRubGesture?.pointerId === event.pointerId ? headRubGesture : null;
+    // Capture and activity have already been handled for this frame.
+    // A release must still end the gesture even with a pending sample.
+    if (gesture?.sample?.pending && frameId !== null && (event.buttons & 1)) {
+      gesture.sample.clientX = event.clientX;
+      gesture.sample.clientY = event.clientY;
       return;
     }
-    if (headRubGesture?.pointerId === event.pointerId) {
+    recordActivity();
+    if (isManualInteractionActive()) return;
+    if (gesture) {
       if ((event.buttons & 1) === 0) {
-        if (stopHeadRub()) scheduleMotion();
+        const stopped = gesture === cheekPinchGesture ? stopCheekPinch() : stopHeadRub();
+        if (stopped) scheduleMotion();
         return;
       }
       if (!canvas.hasPointerCapture(event.pointerId)) canvas.setPointerCapture(event.pointerId);
-      const point = scenePoint(event);
-      const dx = point.x - headRubGesture.start.x;
-      const dy = point.y - headRubGesture.start.y;
-      // 保留鼠标移动方向，限制拖出头部后颈部的摆幅。
-      const scale = Math.max(1, Math.hypot(dx, dy) / headRubRadius);
-      headRubGesture.offset = { x: dx / scale, y: dy / scale };
+      // Multiple pointer samples can arrive between two animation frames.
+      // Keep the last coordinates without retaining the DOM event or its target.
+      // The desktop canvas fills its window until resizeCanvas invalidates it.
+      // A browser preview may have scrolled between animation frames.
+      const sample = gesture.sample ??= {
+        clientX: event.clientX, clientY: event.clientY, bounds: canvas.getBoundingClientRect(), pending: true,
+      };
+      if (!sample.pending && !petWindow) sample.bounds = canvas.getBoundingClientRect();
+      sample.clientX = event.clientX;
+      sample.clientY = event.clientY;
+      sample.pending = true;
+      // A settled pose can receive identical points, including at the drag limit.
+      if (frameId === null && !updateGestureOffset(gesture)) return;
       scheduleMotion();
       return;
     }
@@ -1510,12 +1639,30 @@ async function startBearScene(
     scheduleMotion();
   });
 
-  function scenePoint(event: PointerEvent): MousePosition {
-    const box = canvas.getBoundingClientRect();
+  function scenePoint(
+    { clientX, clientY }: Pick<PointerEvent, 'clientX' | 'clientY'>, box = canvas.getBoundingClientRect(),
+  ): MousePosition {
     return {
-      x: (event.clientX - box.left) * scene.width / box.width,
-      y: (event.clientY - box.top) * scene.height / box.height,
+      x: (clientX - box.left) * scene.width / box.width,
+      y: (clientY - box.top) * scene.height / box.height,
     };
+  }
+
+  function updateGestureOffset(gesture: HeadRubGesture | null): boolean {
+    if (!gesture?.sample?.pending) return false;
+    const sample = gesture.sample;
+    sample.pending = false;
+    const box = sample.bounds;
+    const dx = (sample.clientX - box.left) * scene.width / box.width - gesture.start.x;
+    const dy = (sample.clientY - box.top) * scene.height / box.height - gesture.start.y;
+    // 保留鼠标移动方向，限制拖出头部后颈部的摆幅。
+    const scale = Math.max(1, Math.hypot(dx, dy) / headRubRadius);
+    const x = dx / scale;
+    const y = dy / scale;
+    if (gesture.offset.x === x && gesture.offset.y === y) return false;
+    gesture.offset.x = x;
+    gesture.offset.y = y;
+    return true;
   }
 
   function hitTestHead(path: Path2D | undefined, point: MousePosition): boolean {
@@ -1599,6 +1746,7 @@ async function startBearScene(
       ? undefined : keyAtPoint(point.x, point.y, workstation.devicesFacePet, workstation.keyboardLayout);
     if (!key) {
       if (event.isPrimary && event.pointerType === 'mouse' && !activeIdle && !idleExit && isOnCheek(point)) {
+        cadence.input();
         canvas.setPointerCapture(event.pointerId);
         cheekPinchGesture = { pointerId: event.pointerId, start: point, offset: { x: 0, y: 0 } };
         cheekPinch.returning = false;
@@ -1611,6 +1759,7 @@ async function startBearScene(
         updateSceneLabel();
         scheduleMotion();
       } else if (event.isPrimary && event.pointerType === 'mouse' && isOnHead(point)) {
+        cadence.input();
         canvas.setPointerCapture(event.pointerId);
         headRubGesture = { pointerId: event.pointerId, start: point, offset: { x: 0, y: 0 } };
         resetPointer();
@@ -1643,6 +1792,13 @@ async function startBearScene(
     }
     release(`pointer:${event.pointerId}`);
     if (!nativeMouse && event.pointerType === 'mouse') {
+      // 指针取消时不一定带有具体键号，结束整次握鼠动作。
+      if (event.type === 'pointercancel') {
+        resetPointer();
+        resetMouseButtons();
+        scheduleMotion();
+        return;
+      }
       const button = mouseButtonFromDom(event.button);
       if (button) setMouseButton(button, false);
     }
@@ -1679,7 +1835,7 @@ async function startBearScene(
     motions.clear();
     typingStartedAt = -Infinity;
     lastKeyPressAt = -Infinity;
-    clearSweat();
+    sweat = null;
     clearTypingIdle();
     if (cancelGestures) {
       stopCheekPinch();
@@ -1742,8 +1898,18 @@ async function startBearScene(
     void petWindow.listen<boolean>('pet-visible', ({ payload }) => {
       if (windowVisible === payload) return;
       windowVisible = payload;
+      nativeReveal = false;
       syncVisibility();
     });
+    if (adaptive) {
+      // AppKit can expose the pet before WebKit delivers visibilitychange.
+      // Bridge only that gap. An explicit hide always takes precedence.
+      void petWindow.listen<boolean>('pet-exposed', ({ payload }) => {
+        if (!windowVisible || !document.hidden || nativeReveal === payload) return;
+        nativeReveal = payload;
+        syncVisibility();
+      });
+    }
     void petWindow.listen<PetAction>('pet-input', ({ payload }) => {
       if (payload.kind === 'reset') nativeMouse = false;
       if (!inputEnabled || isHidden() || exitStartedAt !== null) return;
@@ -1789,13 +1955,12 @@ async function startBearScene(
     });
     window.addEventListener('focus', () => resetInput(false));
   }
+  let hiddenLayerTimer: number | undefined;
   function syncVisibility(): void {
+    window.clearTimeout(hiddenLayerTimer);
+    hiddenLayerTimer = undefined;
     if (isHidden()) {
-      if (frameId !== null) {
-        cancelAnimationFrame(frameId);
-        frameId = null;
-      }
-      previousTime = 0;
+      cancelMotion();
       if (restReminder) {
         const now = performance.now();
         beginIdleExit(now);
@@ -1814,18 +1979,36 @@ async function startBearScene(
       resetInput(true, true);
       clearKeyProjections();
       clearMouseClickEffects();
-      releaseExitBuffer();
+      // WebKit may briefly occlude a window during a Space transition.
+      // Drop scratch buffers immediately, but keep the released keyboard
+      // warm through a short occlusion. Explicit hide always frees it.
+      const transient = adaptive && windowVisible;
+      releaseInteractionLayers(transient);
+      if (transient) hiddenLayerTimer = window.setTimeout(releaseInteractionLayers, 3000);
       return;
     }
     armRestTimer(restDueAt);
-    render();
+    // updateIdleScene paints an active idle animation itself.
+    if (!activeIdle || exitStartedAt !== null) render();
     updateIdleScene();
     if (characterSwitch || idleExit || pendingSleep || exitStartedAt !== null) scheduleMotion();
   }
-  document.addEventListener('visibilitychange', syncVisibility);
+  document.addEventListener('visibilitychange', () => {
+    const alreadyShown = nativeReveal && !document.hidden;
+    nativeReveal = false;
+    if (!alreadyShown) syncVisibility();
+  });
+  // A display change can change backing pixels without resizing the CSS box.
+  function watchPixelRatio(): void {
+    const query = window.matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`);
+    query.addEventListener('change', () => {
+      watchPixelRatio();
+      resizeCanvas();
+    }, { once: true });
+  }
+  if (adaptive) watchPixelRatio();
   new ResizeObserver(resizeCanvas).observe(canvas);
   window.addEventListener('resize', resizeCanvas);
-  redrawWhenExitLoads(render);
   restartRestTimer(performance.now());
   updateSceneLabel();
   resizeCanvas();

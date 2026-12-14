@@ -265,14 +265,31 @@ window.addEventListener('load', () => {
     }
   }
 
+  // The keycap can light up correctly even when the paw misses it.
+  function checkTypingTargets(layout) {
+    const codes = [
+      ...Array.from('ABCDEFGHIJKLMNOPQRSTUVWXYZ', letter => 'Key' + letter),
+      'Backquote', 'Minus', 'Equal', 'BracketLeft', 'BracketRight', 'Backslash',
+      'Semicolon', 'Quote', 'Comma', 'Period', 'Slash',
+    ];
+    for (const code of codes) {
+      if (!current.keyForCode(code, layout)?.directTap) throw new Error(layout + ' missed ' + code);
+    }
+    for (const key of current.testKeys(layout)) {
+      if (key.code.startsWith('Numpad') && key.directTap) throw new Error(layout + ' reached for ' + key.code);
+    }
+  }
+
   try {
     checkLegacyCanvas();
+    const layouts = ['87', '98', '104', '108'];
+    for (const layout of layouts) checkTypingTargets(layout);
     // Fractional device scales that exercise subpixel key edges.
     compare(337, '一二', '87', false);
     compare(670, '一二', '104', true);
     for (const width of [84, 168, 333, 445, 498, 520, 650, 672, 1008]) {
       for (const name of ['一二', '布布']) {
-        for (const layout of ['87', '98', '104', '108']) {
+        for (const layout of layouts) {
           for (const reverse of [false, true]) compare(width, name, layout, reverse);
         }
       }

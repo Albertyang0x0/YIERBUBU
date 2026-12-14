@@ -26,6 +26,7 @@ interface KeyPosition {
 export interface KeyPlacement extends Omit<KeySpec, 'units' | 'heightUnits'> {
   width: number;
   height: number;
+  directTap: boolean;
   normal: KeyPosition;
   reversed: KeyPosition;
 }
@@ -69,6 +70,8 @@ const punctuationCodes: Record<string, string> = {
   '`': 'Backquote', '-': 'Minus', '=': 'Equal', '[': 'BracketLeft', ']': 'BracketRight',
   ';': 'Semicolon', "'": 'Quote', ',': 'Comma', '.': 'Period', '/': 'Slash',
 };
+// 反斜杠是单独排布的宽键。按物理键码区分主键区标点和小键盘上的同名符号。
+const punctuationKeys = new Set([...Object.values(punctuationCodes), 'Backslash']);
 
 function keys(labels: string): KeySpec[] {
   return [...labels].map(label => ({
@@ -387,6 +390,7 @@ function buildLayout(spec: LayoutSpec): BuiltLayout {
         ...key,
         width,
         height,
+        directTap: key.code.startsWith('Key') || punctuationKeys.has(key.code),
         normal: {
           x: startX,
           y: rowY,

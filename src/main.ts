@@ -1184,7 +1184,7 @@ async function startBearScene(
     }
     const depth = pressDepthAt(motion.progress);
     const point = keyPoint(motion.key, depth, devicesFacePet, keyboardLayout);
-    let aim = motion.key.code.startsWith('Key') ? point : shortTapPoint(point, side);
+    let aim = motion.key.directTap ? point : shortTapPoint(point, side);
     const swing = Math.min(1, motion.progress / contactProgress);
     // 抬爪时尽早给另一爪让位，落爪时提前对准键帽，避免连敲 G、H 时挤在一起。
     const travel = motion.holds > 0 || motion.completingTap ? hover : typingReady;

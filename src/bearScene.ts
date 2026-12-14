@@ -50,7 +50,7 @@ export function typingHover(side: Hand, shift: number, brace: number): Point {
   return bearToScene.transformPoint({ x: mix(x + shift, 125, brace), y: 179 });
 }
 
-// 小键盘等非字母键只朝对应方向轻拍。先算好目标位置，再做换键插值。
+// 字母和主键区标点直接对准键帽。小键盘等按键只朝对应方向轻拍，再做换键插值。
 export function shortTapPoint(point: Point, side: Hand): Point {
   const key = sceneToBear.transformPoint(point);
   const home = side === 'left' ? 79 : 161;
